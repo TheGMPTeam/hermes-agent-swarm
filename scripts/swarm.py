@@ -185,6 +185,16 @@ def advanced_delegation_protocol() -> str:
     )
 
 
+def planner_board_contract() -> str:
+    return (
+        "## Launcher-owned Kanban graph\n"
+        "- The launcher has already created and linked every planner, worker, verifier, and synthesizer card.\n"
+        "- Do not create, clone, reassign, unblock, block, archive, or complete Kanban cards.\n"
+        "- Do not link or unlink Kanban dependencies.\n"
+        "- Your coordination artifact is PLAN.md plus your assigned report; describe the existing graph without mutating it."
+    )
+
+
 def dependency_contract() -> str:
     return (
         "## Non-circular dependency contract\n"
@@ -479,6 +489,7 @@ def launch(
 
     protocol = advanced_delegation_protocol()
     contract = dependency_contract()
+    board_contract = planner_board_contract()
     planner_id: str | None = None
     if roster.planner:
         planner_id = _create_task(
@@ -492,7 +503,7 @@ def launch(
                 "Create a concise execution plan, acceptance criteria, dependencies, and a delegation map for "
                 "the parallel workers. Write PLAN.md in the shared workspace when one exists. Do not invent "
                 "acceptance requirements for downstream synthesizer artifacts.\n\n"
-                f"{contract}\n\n{protocol}"
+                f"{board_contract}\n\n{contract}\n\n{protocol}"
             ),
             anchor=roster.anchor,
         )

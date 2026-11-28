@@ -130,6 +130,12 @@ class CoordinationIntegrationTests(unittest.TestCase):
         self.assertIn("one batched", text.lower())
         self.assertIn("Kanban", text)
 
+    def test_planner_contract_forbids_mutating_launcher_owned_graph(self):
+        text = swarm.planner_board_contract().lower()
+        self.assertIn("do not create", text)
+        self.assertIn("do not link", text)
+        self.assertIn("launcher", text)
+
     def test_dependency_contract_prevents_verifier_synthesizer_cycle(self):
         text = swarm.dependency_contract()
         self.assertIn("never require the verifier to validate synthesizer", text.lower())
