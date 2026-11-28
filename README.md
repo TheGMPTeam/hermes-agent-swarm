@@ -2,28 +2,39 @@
 
 > ChatGPT-subscription-backed autonomous swarms for Hermes Agent, using the profiles you already maintain.
 
-This skill turns an existing Hermes profile layout into one Kanban swarm. It does **not** clone a canned set of profiles, overwrite profile configuration, or copy credentials. Instead it discovers every configured profile, assigns each one real work, and pins each task to Hermes' `openai-codex` OAuth provider so usage comes from the signed-in ChatGPT/Codex allowance rather than an API key.
+This skill turns an existing Hermes profile layout into one coordinated project system:
+
+- **Hermes Todo** tracks the user-facing goal and lifecycle.
+- **Kanban task lists** hold the durable planner, worker, verifier, and synthesizer cards.
+- **Advanced Delegation** lets capable profiles use bounded `delegate_task` subagents for genuinely independent subtasks.
+- **ChatGPT/Codex OAuth** supplies inference without an OpenAI API key.
+
+It does **not** clone a canned set of profiles, overwrite profile configuration, or copy credentials. Every configured profile is discovered and assigned real work.
 
 ## Swarm shape
 
 For a typical existing layout:
 
 ```text
-root goal (default profile owns the board anchor)
- ├─ default          integration worker
- ├─ planner          planning worker
- ├─ researcher       research worker
- ├─ explore          architecture worker
- ├─ general          cross-cutting worker
- ├─ coder            implementation worker
- ├─ opencode         independent implementation analysis
- ├─ refactorer       structure/refactor worker
- ├─ test-writer      test worker
- ├─ security-auditor security worker
- ├─ doc-writer       documentation worker
- ├─ memtest          persistence/state worker
- ├─ code-reviewer    verifier, gated on every worker
- └─ orchestrator     synthesizer, gated on verification
+root goal + linked Hermes Todo item
+ └─ planner          execution plan and delegation map
+      ├─ default          integration worker
+      ├─ researcher       research worker
+      ├─ explore          architecture worker
+      ├─ general          cross-cutting worker
+      ├─ coder            implementation worker
+      ├─ opencode         independent implementation analysis
+      ├─ refactorer       structure/refactor worker
+      ├─ test-writer      test worker
+      ├─ security-auditor security worker
+      ├─ doc-writer       documentation worker
+      └─ memtest          persistence/state worker
+             |
+             v
+      code-reviewer    verifier, gated on every worker
+             |
+             v
+      orchestrator     synthesizer, gated on verification
 ```
 
 The exact roster is discovered at runtime. New profiles automatically join the next swarm. The preferred verifier is `code-reviewer`; the preferred synthesizer is `orchestrator`. Sensible fallbacks are selected when those names do not exist.
@@ -31,6 +42,8 @@ The exact roster is discovered at runtime. New profiles automatically join the n
 ## Requirements
 
 - Hermes Agent with profiles and the Kanban gateway dispatcher.
+- Hermes Todo enabled in the `default` profile.
+- Advanced delegation enabled for the planner and synthesizer profiles (`delegation.orchestrator_enabled`, concurrency >= 1, depth >= 1).
 - At least three existing profiles.
 - ChatGPT/Codex OAuth configured in Hermes:
 
@@ -72,9 +85,12 @@ python scripts/swarm.py launch "Audit and improve this repository"
 # Launch with one shared persistent workspace for worker handoff.
 python scripts/swarm.py launch_persistent "Build and verify the requested feature"
 
-# Observe the board and dispatcher.
+# Observe and synchronize the linked Todo + Kanban task list.
 python scripts/swarm.py status
+python scripts/swarm.py task-list
 ```
+
+Each launch writes a run manifest under the global Hermes home at `agent-swarm/runs/<root-id>.json`. The manifest links the Todo id, Kanban root, planner, workers, verifier, synthesizer, model, and workspace. `status` and `task-list` use this manifest instead of dumping unrelated board history.
 
 ### Model selection
 
@@ -114,13 +130,14 @@ Hermes profiles can read the global OpenAI Codex OAuth state when they have no p
 
 ## Commands
 
-- `setup` - discover the layout, initialize Kanban, verify ChatGPT OAuth for every profile.
-- `profiles` - print the computed worker/verifier/synthesizer roster.
+- `setup` - discover the layout; verify ChatGPT OAuth, Hermes Todo, Kanban, and advanced delegation readiness.
+- `profiles` - print the computed planner/worker/verifier/synthesizer roster.
 - `models` - print provider, endpoint, selected model, profile count, and OAuth readiness.
-- `launch "GOAL"` - build a scratch-workspace swarm.
-- `launch_persistent "GOAL"` - build a shared-directory swarm whose artifacts survive the run.
-- `status` - print the Kanban board and gateway status.
-- `stop` - reclaim and archive unfinished cards without killing unrelated processes.
+- `launch "GOAL"` - create a linked Todo item plus a scratch-workspace Kanban task list.
+- `launch_persistent "GOAL"` - create a linked Todo item plus a shared-directory task list whose artifacts survive the run.
+- `tasks [ROOT_ID]` / `task-list [ROOT_ID]` - print the recorded task list and synchronize its Todo lifecycle.
+- `status [ROOT_ID]` - synchronize the run, print its task states, and show gateway status.
+- `stop [ROOT_ID]` - reclaim/archive only that recorded swarm's unfinished cards and block its Todo item.
 
 ## Testing
 
@@ -134,8 +151,11 @@ The tests cover profile discovery, global/profile home normalization, whole-layo
 ## Operational notes
 
 - The gateway dispatcher must be running for autonomous pickup: `hermes gateway status`.
-- Every existing profile participates. The default profile is both the board anchor and an integration worker.
+- Every existing profile participates. The default profile is the board anchor and an integration worker.
+- The planner creates the execution/delegation map before workers promote.
+- Workers may use one batched `delegate_task` call for independent subtasks; child claims remain unverified until the assigned profile checks them.
 - The verifier depends on every worker; the synthesizer depends on the verifier.
+- Todo is the user-facing lifecycle, Kanban is the durable execution task list, and run manifests link both systems.
 - Persistent launches use one shared `dir:` workspace. Scratch launches rely on Kanban task results and discard per-worker scratch files.
 - OAuth and model limits are real constraints. A large swarm consumes the same ChatGPT/Codex allowance used by other signed-in Codex clients.
 
