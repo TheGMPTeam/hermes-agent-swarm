@@ -1,178 +1,143 @@
 # hermes-agent-swarm
 
-> Idle-by-default, live-on-call autonomous agent swarms for [Hermes Agent](https://github.com/NousResearch/Hermes), with role-fit models and local-Ollama vision.
+> ChatGPT-subscription-backed autonomous swarms for Hermes Agent, using the profiles you already maintain.
 
-A reusable skill that turns Hermes into a **multi-agent orchestrator**. It defines 6 role-based
-profiles (isolated agent identities) that do nothing until invoked, then runs a **Kanban swarm**
-(parallel workers → verifier → synthesizer) driven by the gateway's embedded dispatcher. The
-dispatcher stays live to pick up and continue work until the whole task tree completes.
+This skill turns an existing Hermes profile layout into one Kanban swarm. It does **not** clone a canned set of profiles, overwrite profile configuration, or copy credentials. Instead it discovers every configured profile, assigns each one real work, and pins each task to Hermes' `openai-codex` OAuth provider so usage comes from the signed-in ChatGPT/Codex allowance rather than an API key.
 
+## Swarm shape
+
+For a typical existing layout:
+
+```text
+root goal (default profile owns the board anchor)
+ ├─ default          integration worker
+ ├─ planner          planning worker
+ ├─ researcher       research worker
+ ├─ explore          architecture worker
+ ├─ general          cross-cutting worker
+ ├─ coder            implementation worker
+ ├─ opencode         independent implementation analysis
+ ├─ refactorer       structure/refactor worker
+ ├─ test-writer      test worker
+ ├─ security-auditor security worker
+ ├─ doc-writer       documentation worker
+ ├─ memtest          persistence/state worker
+ ├─ code-reviewer    verifier, gated on every worker
+ └─ orchestrator     synthesizer, gated on verification
 ```
-goal (root)
- ├─ worker: researcher   →  research findings        (longcat-2.0:free, 1M ctx)
- ├─ worker: coder        →  implementation / script   (solar-pro4:free, 512K ctx)
- ├─ worker: writer       →  documentation             (longcat-2.0:free, 1M ctx)
- ├─ worker: visioner     →  UI / screenshot report    (local Ollama minicpm-v4.6)
- ├─ verifier: verifier   (gated on all workers)        (solar-pro4:free)
- └─ synthesizer: orchestrator (gated on verifier)      (longcat-2.0:free)
+
+The exact roster is discovered at runtime. New profiles automatically join the next swarm. The preferred verifier is `code-reviewer`; the preferred synthesizer is `orchestrator`. Sensible fallbacks are selected when those names do not exist.
+
+## Requirements
+
+- Hermes Agent with profiles and the Kanban gateway dispatcher.
+- At least three existing profiles.
+- ChatGPT/Codex OAuth configured in Hermes:
+
+```bash
+hermes auth add openai-codex
+hermes auth status openai-codex
 ```
 
-## Why
-
-- **Idle by default.** Profiles exist on disk but spawn nothing. No running cost until you call them.
-- **Live on call.** `launch` builds a swarm graph; the launchd-supervised gateway dispatcher
-  claims ready tasks and spawns the assigned profile as a real subprocess.
-- **Lives until done.** The dispatcher ticks (~60s) and picks up any task that becomes ready,
-  so workers → verifier → synthesizer flow automatically and continue across the board.
-- **Role-fit models.** Each profile uses a free model matched to its job (huge-context research/
-  writing/orchestration vs. code/verification vs. local vision).
-- **Persistent handoff.** `launch_persistent*` gives every agent one shared `dir:` workspace so
-  output survives across the chain and the final deliverable outlives the run.
+No OpenAI API key is required. OpenAI documents Codex access through eligible ChatGPT plans and sign-in with a ChatGPT account. Usage remains subject to the plan's Codex limits.
 
 ## Install
 
-This is a Hermes **skill**. Drop it into your skills directory:
+Clone as a global/default-profile skill:
 
 ```bash
-# clone into your Hermes skills folder (or copy the directory)
-git clone git@github.com:TheGMPTeam/hermes-agent-swarm.git ~/.hermes/skills/agent-swarm
+git clone https://github.com/TheGMPTeam/hermes-agent-swarm.git ~/.hermes/skills/agent-swarm
 ```
 
-Requires Hermes Agent v0.20.4+ (Kanban + gateway dispatcher) and a Nous Portal account for the
-cloud roles. Vision uses a **local Ollama** host running `minicpm-v4.6` (or any vision model).
+On Windows Hermes layouts, place it under the global skill root, for example:
+
+```text
+%LOCALAPPDATA%\hermes\skills\agent-swarm
+```
+
+Do not copy it into every profile. The launcher discovers and dispatches to the existing global profile layout.
 
 ## Usage
 
 ```bash
-# 1. Idle-safe setup: create+describe the 6 profiles, init the board. No processes spawned.
-python3 ~/.hermes/skills/agent-swarm/scripts/swarm.py setup
+# Read-only profile discovery plus OAuth checks; initializes the board if needed.
+python scripts/swarm.py setup
 
-# 2. Launch a swarm for a goal (this is what "starts" the autonomous run)
-python3 ~/.hermes/skills/agent-swarm/scripts/swarm.py launch "Produce a comparison of local LLM inference tools: research, build a benchmark script, write a README, verify, synthesize a report."
+# Show exactly how existing profiles will be assigned.
+python scripts/swarm.py profiles
 
-# 3. Watch it run (the gateway dispatcher is already live)
-python3 ~/.hermes/skills/agent-swarm/scripts/swarm.py status
+# Launch with scratch workspaces.
+python scripts/swarm.py launch "Audit and improve this repository"
+
+# Launch with one shared persistent workspace for worker handoff.
+python scripts/swarm.py launch_persistent "Build and verify the requested feature"
+
+# Observe the board and dispatcher.
+python scripts/swarm.py status
 ```
 
-### Variants
+### Model selection
 
-| Command | What it does |
-|---|---|
-| `launch "GOAL"` | Scratch-workspace swarm; dispatcher picks it up. |
-| `launch_vision "GOAL"` | Adds the `visioner` worker (local Ollama) for UI/screenshot tasks. |
-| `launch_persistent "GOAL"` | Shared `dir:` workspace — handoff survives across agents. |
-| `launch_persistent_vision "GOAL"` | Persistent + visioner. |
-| `status` | Kanban board + gateway dispatcher health. |
-| `stop` | Manually stand down: reclaim running claims, archive the swarm. |
-| `models` | Show the configured models and how to change them. |
+The default task override is:
 
-### VirusGPT integration — `vgctl swarm`
+```text
+provider: openai-codex
+model:    gpt-5.6-sol-900k
+```
 
-Inside the VirusGPT repo (`/Users/Master/virusgpt-mac`), a `vgctl swarm` subcommand wraps this
-skill and targets the stack:
+Override it without changing any profile:
 
 ```bash
-python3 vgctl.py swarm run            # persistent-vision swarm with a sensible VirusGPT goal
-python3 vgctl.py swarm run "your goal here"
-python3 vgctl.py swarm --no-vision run "goal"   # omit the UI-inspection worker
-python3 vgctl.py swarm status | stop | models
+python scripts/swarm.py --model gpt-6-sol-900k launch_persistent "your goal"
 ```
 
-## Role profiles (fit to role)
+or:
 
-| Profile | Model | Provider | Context | Role |
-|---|---|---|---|---|
-| `researcher` | `meituan/longcat-2.0:free` | nous | 1M | Web research, extraction, citations |
-| `writer` | `meituan/longcat-2.0:free` | nous | 1M | Docs, READMEs, copy |
-| `orchestrator` | `meituan/longcat-2.0:free` | nous | 1M | Decompose goals + synthesize |
-| `coder` | `upstage/solar-pro4:free` | nous | 512K | Code, builds, tests |
-| `verifier` | `upstage/solar-pro4:free` | nous | 512K | QA gate |
-| `visioner` | `minicpm-v4.6:latest` | **local ollama @ 10.0.0.120:11434** | — | Vision/UI inspection |
+```bash
+HERMES_SWARM_MODEL=gpt-6-sol-900k python scripts/swarm.py launch "your goal"
+```
 
-Repoint any model via the constants at the top of `scripts/swarm.py`
-(`LONGCAT`, `SOLAR`, `VISION_MODEL`, `VISION_BASE_URL`, `ROLE_MODEL`).
+Use a model shown for your account in Hermes' model picker. Model availability is account- and plan-dependent.
 
-## How to get the model names
+## Profile safety
 
-The free `:free` slugs aren't obvious — most guesses 404, and the display name in the
-Portal UI (e.g. "Solar Pro4:Free") is **not** the slug you configure (that's
-`upstage/solar-pro4:free`). Three reliable ways to discover the exact `provider/model`
-string:
+`setup` deliberately does **not** run any of these operations:
 
-1. **Switch the model in the Hermes chat (easiest).** In the Hermes desktop/app UI, change
-   the model dropdown to the one you want. The active session now runs on that model, and you
-   (or the agent) can read the exact slug with:
-   ```bash
-   hermes config get model          # -> default: <provider/model>
-   ```
-   Copy that `provider/model` value into `scripts/swarm.py`.
+- `hermes profile create`
+- `hermes profile describe`
+- `hermes config set ... -p PROFILE`
+- copying `auth.json`, `.env`, `SOUL.md`, `AGENTS.md`, memories, or skills
 
-2. **Read the Portal's recommended-model cache (no probing).** Hermes caches the live,
-   account-specific model list — the slugs it contains are exactly the ones that resolve:
-   ```bash
-   # print every :free slug available to your account
-   python3 - <<'PY'
-   import json, os, glob, re
-   home = os.path.expanduser("~/.hermes")
-   for p in glob.glob(os.path.join(home, "**", "nous_recommended_cache.json"), recursive=True):
-       try: d = json.load(open(p))
-       except Exception: continue
-       for s in sorted(set(re.findall(r'"([A-Za-z0-9_./\-]+?:free)"', json.dumps(d)))):
-           print(s)
-   PY
-   ```
+Each task receives `--model MODEL --provider openai-codex` as a Kanban task override. Existing profile identities, tools, skills, routing, local-model defaults, and fallback chains remain untouched.
 
-3. **Probe a candidate with `hermes chat`.** Verify a slug live:
-   ```bash
-   hermes chat -m "<provider/model>" -q "say pong"
-   ```
-   - *"not found"* / 404 → slug invalid
-   - *"Billing or credits exhausted"* → exists, needs paid credits
-   - *"context window ... below minimum"* → exists, too small for Hermes (needs ≥64K)
-   - clean reply → **working**
+Hermes profiles can read the global OpenAI Codex OAuth state when they have no profile-specific override. `setup` verifies access profile-by-profile before creating a swarm.
 
-Once you have a working `provider/model`, set it per-role in `ROLE_MODEL` (in
-`scripts/swarm.py`) and re-run `setup`, or override one task at dispatch time:
-`hermes kanban set-model <task_id> <provider/model>`.
+## Commands
 
-> Verified working free models on this Portal: `meituan/longcat-2.0:free` (1M ctx),
-> `upstage/solar-pro4:free` (512K ctx), `tencent/hy3:free` (256K ctx). Vision uses a
-> **local Ollama** model (`minicpm-v4.6`), not Nous. See
-> [`references/nous-free-models.md`](references/nous-free-models.md) for the full probe log.
+- `setup` - discover the layout, initialize Kanban, verify ChatGPT OAuth for every profile.
+- `profiles` - print the computed worker/verifier/synthesizer roster.
+- `models` - print provider, endpoint, selected model, profile count, and OAuth readiness.
+- `launch "GOAL"` - build a scratch-workspace swarm.
+- `launch_persistent "GOAL"` - build a shared-directory swarm whose artifacts survive the run.
+- `status` - print the Kanban board and gateway status.
+- `stop` - reclaim and archive unfinished cards without killing unrelated processes.
 
-## Rate limiting on the free tier
+## Testing
 
-The Nous free tier caps requests per 60-second window. With several workers firing in
-parallel, you can hit the wall. How to stay under it depends on how you drive the models:
+```bash
+python -m unittest discover -s tests -v
+python -m py_compile scripts/swarm.py
+```
 
-- **Using the Hermes CLI / gateway dispatcher (this skill's default):** you usually do NOT
-  need to add a delay. Hermes detects HTTP 429 (`rate_limited`) internally and applies a
-  **cooldown/quarantine** with *on-disk state shared across the parallel worker processes*,
-  so concurrent workers coordinate backoff automatically. Just let the dispatcher retry.
-- **Driving the API yourself (custom Python loop calling `hermes chat` or `/v1` directly):**
-  insert a small inter-call delay so you never exceed ~50 requests / 60s. Example:
-  ```python
-  import time
-  for task in tasks:
-      do_call(task)
-      time.sleep(1.2)   # spreads calls so you stay under the per-minute cap
-  ```
-  (A `sleep` placed in this repo's `swarm.py` will NOT help — `swarm.py` only creates Kanban
-  tasks, a handful per launch; the model calls happen inside the spawned worker agents, where
-  Hermes's own cooldown already applies.)
+The tests cover profile discovery, global/profile home normalization, whole-layout participation, semantic role selection, task titles, and ChatGPT provider overrides.
 
-## How it works
+## Operational notes
 
-- **Dispatcher, not a daemon.** The standalone `hermes kanban daemon` is deprecated; the real
-  dispatcher lives inside the gateway (`hermes gateway status` must show running).
-- **Gating.** Verifier is linked as a child of every worker (PARENT→CHILD), so it can't start
-  until they finish; the synthesizer is linked as a child of the verifier. The dispatcher drives
-  all of it.
-- **Persistent handoff.** `launch_persistent*` assigns every card the same `dir:` workspace. The
-  handoff between agents is the filesystem in that shared directory.
-
-See [`references/`](references/) for the debugging notes and free-model probe results gathered
-while building this.
+- The gateway dispatcher must be running for autonomous pickup: `hermes gateway status`.
+- Every existing profile participates. The default profile is both the board anchor and an integration worker.
+- The verifier depends on every worker; the synthesizer depends on the verifier.
+- Persistent launches use one shared `dir:` workspace. Scratch launches rely on Kanban task results and discard per-worker scratch files.
+- OAuth and model limits are real constraints. A large swarm consumes the same ChatGPT/Codex allowance used by other signed-in Codex clients.
 
 ## License
 

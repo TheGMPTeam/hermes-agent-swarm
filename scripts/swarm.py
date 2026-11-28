@@ -1,263 +1,414 @@
 #!/usr/bin/env python3
-"""agent-swarm driver: idle-by-default subagent profiles + Kanban swarm.
+"""ChatGPT-backed Hermes swarm using the profiles already installed.
 
-Profiles exist on disk but are NOT spawned until `launch` is called. The gateway's
-embedded dispatcher (launchd-supervised) picks up ready tasks and stays live to
-continue work until the task tree completes. No standalone `kanban daemon` (deprecated).
+The launcher never creates, clones, rewrites, or deletes profiles. It discovers the
+current Hermes layout, assigns every existing profile to the swarm, and pins each
+Kanban task to the OpenAI Codex OAuth provider used by a ChatGPT subscription.
 
 Usage:
-  swarm.py setup                 # create+describe 6 role profiles (idempotent); init board
-  swarm.py launch "GOAL"         # build swarm graph (scratch); dispatcher picks it up
-  swarm.py launch_persistent "GOAL"   # shared dir: workspace survives across agents
-  swarm.py launch_vision "GOAL"        # adds a visioner worker (local Ollama) for UI/screenshot tasks
-  swarm.py launch_persistent_vision "GOAL"  # persistent + vision
-  swarm.py status                # board + gateway dispatcher health
-  swarm.py stop                  # manually stand down: reclaim + archive the swarm
-  swarm.py models                # show configured models
+  swarm.py setup
+  swarm.py launch "GOAL"
+  swarm.py launch_persistent "GOAL"
+  swarm.py status
+  swarm.py stop
+  swarm.py models
+  swarm.py profiles
 """
+from __future__ import annotations
+
+import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable, Sequence
 
-HERMES = os.path.expanduser("~/.hermes/hermes-agent/venv/bin/hermes")
-PROVIDER = "nous"
-# Three working FREE models on this Nous Portal, each fit to a role by context size:
-#   longcat-2.0  ~1M ctx   -> research/writing/orchestration (huge context)
-#   solar-pro4   512K ctx  -> coding/verification (large codebases + test logs)
-#   hy3:free     256K ctx  -> default/fallback
-# (Every other :free slug 404s; paid models need credits.)
-LONGCAT = "meituan/longcat-2.0:free"
-SOLAR   = "upstage/solar-pro4:free"
-SWARM_MODEL = "tencent/hy3:free"          # fallback / default
-# Vision/UI-seeing tasks run on a LOCAL Ollama vision model (no cloud, no cost).
-# This is the one vision-capable model pulled on the LAN Ollama host.
-VISION_MODEL = "minicpm-v4.6:latest"
-VISION_PROVIDER = "ollama"
-VISION_BASE_URL = "http://10.0.0.120:11434"
+CHATGPT_PROVIDER = "openai-codex"
+CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/codex"
+DEFAULT_MODEL = os.environ.get("HERMES_SWARM_MODEL", "gpt-5.6-sol-900k")
 
-# per-role model assignment (fit model to role by context need)
-ROLE_MODEL = {
-    "researcher":   LONGCAT,   # long source dumps
-    "writer":       LONGCAT,   # long docs
-    "orchestrator": LONGCAT,   # holds whole task tree + all outputs
-    "coder":        SOLAR,     # large codebases + build logs
-    "verifier":     SOLAR,     # reads all artifacts + tests
-    "visioner":     VISION_MODEL,  # local Ollama (handled separately)
+TASK_TITLES = {
+    "default": "Integrate the goal across the existing Hermes environment",
+    "planner": "Plan the implementation and define acceptance criteria",
+    "researcher": "Research the goal and gather source-backed findings",
+    "explore": "Explore the repository and identify relevant architecture",
+    "general": "Investigate cross-cutting concerns and integration risks",
+    "coder": "Implement the required code and run focused tests",
+    "opencode": "Produce an independent implementation analysis",
+    "refactorer": "Review structure and propose minimal safe refactors",
+    "test-writer": "Create and run tests for the requested behavior",
+    "security-auditor": "Audit security privacy and credential boundaries",
+    "doc-writer": "Draft user-facing documentation and migration notes",
+    "writer": "Draft user-facing documentation and migration notes",
+    "memtest": "Check persistence memory and state-handling behavior",
+    "visioner": "Inspect visual output and report interface defects",
 }
 
-ROLES = {
-    "researcher":   "Autonomous research agent. Excels at web search, source extraction, literature/API surveys, fact-checking, and synthesizing findings into structured briefs with citations.",
-    "coder":        "Autonomous software engineering agent. Excels at writing, debugging, refactoring, and testing code across Python, web, and shell; runs builds and verifies fixes empirically.",
-    "writer":       "Autonomous technical writing agent. Excels at turning research and code into polished docs, READMEs, reports, and user-facing copy.",
-    "verifier":     "Autonomous QA/verification agent. Excels at reviewing outputs for correctness, broken links, failed tests, and unmet requirements; requests changes with concrete evidence.",
-    "orchestrator": "Autonomous orchestration agent. Excels at decomposing goals into tasks, assigning them to role profiles, monitoring a kanban board, and synthesizing worker outputs into a final deliverable.",
-    "visioner":     "Autonomous vision/UI-inspection agent. Runs a local Ollama vision model to look at screenshots, UI states, and rendered output; reports what it sees, detects visual bugs, layout breaks, and missing elements. Use for any task requiring seeing the interface.",
-}
-
-# roles that use the local Ollama vision model instead of the cloud SWARM_MODEL
-VISION_ROLES = {"visioner"}
+SYNTHESIZER_PREFERENCE = ("orchestrator", "doc-writer", "writer", "general")
+VERIFIER_PREFERENCE = ("code-reviewer", "security-auditor", "test-writer", "verifier")
 
 
-def run(*args, check=True):
-    r = subprocess.run([HERMES, *args], capture_output=True, text=True)
-    if check and r.returncode != 0:
-        sys.stderr.write(r.stderr)
-    return r
+@dataclass(frozen=True)
+class Roster:
+    anchor: str
+    workers: tuple[str, ...]
+    verifier: str
+    synthesizer: str
+
+    @property
+    def participants(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.workers, self.verifier, self.synthesizer)))
 
 
-def setup():
-    print("== agent-swarm setup ==")
-    # init board (idempotent)
-    run("kanban", "init", check=False)
-    # create profiles (clone default -> inherits model/provider)
-    for name in ROLES:
-        r = run("profile", "create", name, "--clone", "--no-alias", check=False)
-        print(f"  profile {name}: {'exists/created' if r.returncode == 0 or 'already' in r.stderr else r.stderr.strip()[:60]}")
-    # set role descriptions
-    for name, desc in ROLES.items():
-        run("profile", "describe", name, "--text", desc, check=False)
-        print(f"  described {name}")
-    # point every role at its fit-to-role model
-    for name in ROLES:
-        if name in VISION_ROLES:
-            run("config", "set", "model", VISION_MODEL, "--profile", name, check=False)
-            run("config", "set", "model.provider", VISION_PROVIDER, "--profile", name, check=False)
-            run("config", "set", "model.base_url", VISION_BASE_URL, "--profile", name, check=False)
+def global_hermes_home(home: Path | str | None = None) -> Path:
+    """Resolve the global Hermes root even when HERMES_HOME names a profile."""
+    if home is None:
+        configured = os.environ.get("HERMES_HOME", "").strip()
+        if configured:
+            candidate = Path(configured).expanduser()
+        elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+            candidate = Path(os.environ["LOCALAPPDATA"]) / "hermes"
         else:
-            run("config", "set", "model", ROLE_MODEL.get(name, SWARM_MODEL), "--profile", name, check=False)
-            # reset provider/base_url to the cloud so a stale Ollama base_url can't leak in
-            run("config", "set", "model.provider", PROVIDER, "--profile", name, check=False)
-            run("config", "set", "model.base_url", "https://inference-api.nousresearch.com/v1", "--profile", name, check=False)
-        # give workers the exec tools they need (dispatcher spawns are scoped tight)
-        run("config", "set", "toolsets",
-            "terminal,code_execution,file,kanban,web,skills,memory,todo,vision",
-            "--profile", name, check=False)
-    print(f"  roles -> researcher/writer/orchestrator:{LONGCAT}  coder/verifier:{SOLAR}  vision:{VISION_MODEL}@{VISION_BASE_URL}  + toolset")
-    # ensure gateway dispatcher is up (it does the autonomous picking-up)
-    g = run("gateway", "status", check=False)
-    if "Gateway is supervised" in g.stdout or "running" in g.stdout.lower():
-        print("  gateway dispatcher: RUNNING (autonomous pickup live)")
+            candidate = Path.home() / ".hermes"
     else:
-        print("  gateway NOT running -> `hermes gateway start` to enable autonomous pickup")
-    print("setup complete (nothing running yet — idle).")
+        candidate = Path(home).expanduser()
+
+    candidate = candidate.resolve()
+    if candidate.parent.name == "profiles":
+        return candidate.parent.parent
+    return candidate
 
 
-def launch(goal, persistent=False, workspace=None, with_vision=False):
-    print("== agent-swarm launch ==")
-    setup()
-    # worker roster — visioner (local Ollama) is added only when requested
-    workers = [("Research and gather findings", "researcher"),
-               ("Implement or build the artifacts", "coder"),
-               ("Draft the documentation and READMEs", "writer")]
-    if with_vision:
-        workers.append(("Inspect the UI / screenshots and report what is visible", "visioner"))
-    if not persistent:
-        args = ["kanban", "swarm", goal]
-        for title, profile in workers:
-            args += ["--worker", f"{profile}:{title}"]
-        args += ["--verifier", "verifier", "--synthesizer", "orchestrator",
-                 "--priority", "10", "--created-by", "default", "--json"]
-        r = run(*args, check=False)
-        try:
-            info = json.loads(r.stdout)
-            print("  swarm built:")
-            print(f"    root:       {info['root_id']}")
-            for i, w in enumerate(info["worker_ids"]):
-                print(f"    worker[{i}]:  {w}")
-            print(f"    verifier:   {info['verifier_id']}")
-            print(f"    synthesizer:{info['synthesizer_id']}")
-        except Exception:
-            print(r.stdout, r.stderr)
-    else:
-        # Persistent shared workspace: every agent writes to the SAME dir: path,
-        # so output survives across the chain and the final deliverable persists
-        # after completion (scratch would delete it). The handoff is the filesystem.
-        import re
-        slug = re.sub(r"[^a-z0-9]+", "-", goal.lower())[:40].strip("-")
-        if not workspace:
-            workspace = os.path.expanduser(f"~/.hermes/swarm-workspaces/{slug}")
-        os.makedirs(workspace, exist_ok=True)
-        wspec = f"dir:{workspace}"
-        # root blackboard — complete it immediately so children can promote
-        # (matches the `kanban swarm` root behavior: a shared audit anchor)
-        root = run("kanban", "create", f"Swarm: {goal}",
-                   "--assignee", "default", "--workspace", "scratch",
-                   "--priority", "10", "--created-by", "default", "--json", check=False)
-        root_id = json.loads(root.stdout)["id"] if root.stdout.strip().startswith("{") else None
-        run("kanban", "complete", root_id, check=False)
-        # parallel workers share the persistent dir
-        worker_ids = []
-        for title, profile in workers:
-            a = run("kanban", "create", title, "--assignee", profile,
-                    "--parent", root_id, "--workspace", wspec,
-                    "--priority", "10", "--created-by", "default", "--json", check=False)
-            try:
-                worker_ids.append(json.loads(a.stdout)["id"])
-            except Exception:
-                pass
-        # verifier gated on all workers; also persistent so it can read their output.
-        # link direction is PARENT->CHILD, so link each WORKER (parent) to VERIFIER (child).
-        ver = run("kanban", "create", "Verify swarm outputs", "--assignee", "verifier",
-                  "--parent", root_id, "--workspace", wspec,
-                  "--priority", "10", "--created-by", "default", "--json", check=False)
-        ver_id = json.loads(ver.stdout)["id"] if ver.stdout.strip().startswith("{") else None
-        for w in worker_ids:
-            run("kanban", "link", w, ver_id, check=False)  # verifier depends on each worker
-        # synthesizer gated on verifier; persistent -> final deliverable survives.
-        # link VERIFIER (parent) to SYNTHESIZER (child).
-        syn = run("kanban", "create", "Synthesize swarm outputs", "--assignee", "orchestrator",
-                  "--parent", root_id, "--workspace", wspec,
-                  "--priority", "10", "--created-by", "default", "--json", check=False)
-        syn_id = json.loads(syn.stdout)["id"] if syn.stdout.strip().startswith("{") else None
-        run("kanban", "link", ver_id, syn_id, check=False)
-        print(f"  persistent swarm built in: {workspace}")
-        print(f"    root:       {root_id}")
-        print(f"    workers:    {worker_ids}")
-        print(f"    verifier:   {ver_id}")
-        print(f"    synthesizer:{syn_id}")
-    print("  dispatcher will pick up ready tasks on its next tick (idle->live).")
-    print("  watch:  python3", __file__, "status")
+def discover_profiles(home: Path | str | None = None) -> list[str]:
+    """Return configured profiles without creating or modifying any profile."""
+    root = global_hermes_home(home)
+    profiles: list[str] = []
+    if (root / "config.yaml").is_file():
+        profiles.append("default")
+
+    profiles_dir = root / "profiles"
+    if profiles_dir.is_dir():
+        profiles.extend(
+            child.name
+            for child in profiles_dir.iterdir()
+            if child.is_dir() and (child / "config.yaml").is_file()
+        )
+    return sorted(dict.fromkeys(profiles), key=lambda name: (name != "default", name))
 
 
-def launch_persistent(goal):
-    launch(goal, persistent=True)
+def _pick(preferences: Iterable[str], available: Sequence[str], excluded: set[str]) -> str | None:
+    for name in preferences:
+        if name in available and name not in excluded:
+            return name
+    for name in available:
+        if name not in excluded:
+            return name
+    return None
 
 
-def launch_vision(goal):
-    launch(goal, with_vision=True)
+def build_roster(profiles: Sequence[str]) -> Roster:
+    """Assign every existing profile; never synthesize a replacement profile."""
+    ordered = list(dict.fromkeys(profiles))
+    if len(ordered) < 3:
+        raise ValueError("At least three existing profiles are required for worker/verifier/synthesizer roles")
+
+    anchor = "default" if "default" in ordered else ordered[0]
+    synthesizer = _pick(SYNTHESIZER_PREFERENCE, ordered, {anchor})
+    if synthesizer is None:
+        raise ValueError("No synthesizer profile is available")
+    verifier = _pick(VERIFIER_PREFERENCE, ordered, {anchor, synthesizer})
+    if verifier is None:
+        raise ValueError("No verifier profile is available")
+
+    workers = tuple(name for name in ordered if name not in {verifier, synthesizer})
+    return Roster(anchor=anchor, workers=workers, verifier=verifier, synthesizer=synthesizer)
 
 
-def launch_persistent_vision(goal):
-    launch(goal, persistent=True, with_vision=True)
+def task_title(profile: str) -> str:
+    return TASK_TITLES.get(profile, f"Contribute the {profile.replace('-', ' ')} perspective to the goal")
 
 
-def status():
-    print("== agent-swarm status ==")
-    run("kanban", "list", check=False)
-    print("--- gateway dispatcher ---")
-    run("gateway", "status", check=False)
+def model_override_args(model: str) -> list[str]:
+    return ["--model", model, "--provider", CHATGPT_PROVIDER]
 
 
-def stop():
-    print("== agent-swarm stop (manual stand-down) ==")
-    # reclaim any running claims, then archive the swarm root + children
-    ls = run("kanban", "list", "--json", check=False)
+def hermes_command() -> str:
+    configured = os.environ.get("HERMES_BIN", "").strip()
+    if configured:
+        return configured
+    found = shutil.which("hermes")
+    if found:
+        return found
+    legacy = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes"
+    if legacy.exists():
+        return str(legacy)
+    raise RuntimeError("Hermes CLI not found; set HERMES_BIN or add hermes to PATH")
+
+
+def run(*args: str, check: bool = True, echo: bool = False) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run([hermes_command(), *args], capture_output=True, text=True)
+    if echo:
+        if result.stdout:
+            print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end="" if result.stderr.endswith("\n") else "\n")
+    if check and result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"Hermes exited {result.returncode}")
+    return result
+
+
+def run_profile(profile: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return run("-p", profile, *args, check=check)
+
+
+def _json_result(result: subprocess.CompletedProcess[str], action: str) -> dict:
     try:
-        rows = json.loads(ls.stdout)
-    except Exception:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"{action} did not return JSON: {detail}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{action} returned an unexpected payload")
+    return payload
+
+
+def auth_status(profile: str) -> bool:
+    result = run_profile(profile, "auth", "status", CHATGPT_PROVIDER, check=False)
+    return result.returncode == 0 and "logged in" in (result.stdout + result.stderr).lower()
+
+
+def setup(model: str = DEFAULT_MODEL) -> Roster:
+    print("== hermes-agent-swarm setup ==")
+    profiles = discover_profiles()
+    roster = build_roster(profiles)
+    run("kanban", "init", check=False)
+
+    missing_auth = [profile for profile in profiles if not auth_status(profile)]
+    if missing_auth:
+        joined = ", ".join(missing_auth)
+        raise RuntimeError(
+            f"ChatGPT OAuth is unavailable to profiles: {joined}. "
+            "Run `hermes auth add openai-codex` in the global/default profile."
+        )
+
+    print(f"  provider:    {CHATGPT_PROVIDER} (ChatGPT subscription OAuth)")
+    print(f"  model:       {model}")
+    print(f"  anchor:      {roster.anchor}")
+    print(f"  workers:     {', '.join(roster.workers)}")
+    print(f"  verifier:    {roster.verifier}")
+    print(f"  synthesizer: {roster.synthesizer}")
+    print(f"  joined:      {len(roster.participants)} existing profiles")
+    print("  profile mutations: none")
+    return roster
+
+
+def _slug(goal: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", goal.lower())[:48].strip("-") or "swarm"
+
+
+def _create_task(
+    title: str,
+    *,
+    assignee: str,
+    parent: str,
+    workspace: str,
+    model: str,
+    body: str,
+    anchor: str,
+) -> str:
+    args = [
+        "kanban", "create", title,
+        "--body", body,
+        "--assignee", assignee,
+        "--parent", parent,
+        "--workspace", workspace,
+        "--priority", "10",
+        "--created-by", anchor,
+        "--goal",
+        "--json",
+        *model_override_args(model),
+    ]
+    payload = _json_result(run(*args), f"create task for {assignee}")
+    task_id = payload.get("id")
+    if not task_id:
+        raise RuntimeError(f"create task for {assignee} returned no id")
+    return str(task_id)
+
+
+def launch(
+    goal: str,
+    *,
+    persistent: bool = False,
+    workspace: str | None = None,
+    model: str = DEFAULT_MODEL,
+) -> dict[str, object]:
+    roster = setup(model)
+    if persistent:
+        target = Path(workspace).expanduser() if workspace else (
+            global_hermes_home() / "swarm-workspaces" / f"{_slug(goal)}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        target.mkdir(parents=True, exist_ok=True)
+        workspace_spec = f"dir:{target.resolve()}"
+    else:
+        workspace_spec = "scratch"
+
+    root_payload = _json_result(
+        run(
+            "kanban", "create", f"Swarm goal - {goal}",
+            "--body", goal,
+            "--assignee", roster.anchor,
+            "--workspace", "scratch",
+            "--priority", "10",
+            "--created-by", roster.anchor,
+            "--json",
+        ),
+        "create swarm root",
+    )
+    root_id = str(root_payload.get("id") or "")
+    if not root_id:
+        raise RuntimeError("create swarm root returned no id")
+    run("kanban", "complete", root_id)
+
+    worker_ids: list[str] = []
+    for profile in roster.workers:
+        worker_ids.append(
+            _create_task(
+                task_title(profile),
+                assignee=profile,
+                parent=root_id,
+                workspace=workspace_spec,
+                model=model,
+                body=f"Overall swarm goal:\n{goal}\n\nComplete the assigned role and leave evidence for downstream reviewers.",
+                anchor=roster.anchor,
+            )
+        )
+
+    verifier_id = _create_task(
+        "Verify every swarm output against the goal and acceptance criteria",
+        assignee=roster.verifier,
+        parent=root_id,
+        workspace=workspace_spec,
+        model=model,
+        body=f"Overall swarm goal:\n{goal}\n\nReview every worker result. Report failures with exact evidence before approving.",
+        anchor=roster.anchor,
+    )
+    for worker_id in worker_ids:
+        run("kanban", "link", worker_id, verifier_id)
+
+    synthesizer_id = _create_task(
+        "Synthesize the verified outputs into the final deliverable",
+        assignee=roster.synthesizer,
+        parent=root_id,
+        workspace=workspace_spec,
+        model=model,
+        body=f"Overall swarm goal:\n{goal}\n\nUse only verified results and produce the final integrated deliverable.",
+        anchor=roster.anchor,
+    )
+    run("kanban", "link", verifier_id, synthesizer_id)
+
+    result: dict[str, object] = {
+        "root_id": root_id,
+        "worker_ids": worker_ids,
+        "verifier_id": verifier_id,
+        "synthesizer_id": synthesizer_id,
+        "profiles": list(roster.participants),
+        "provider": CHATGPT_PROVIDER,
+        "model": model,
+        "workspace": workspace_spec,
+    }
+    print(json.dumps(result, indent=2))
+    print("Dispatcher pickup: `hermes gateway status`; board: `swarm.py status`.")
+    return result
+
+
+def status() -> None:
+    print("== hermes-agent-swarm status ==")
+    run("kanban", "list", echo=True, check=False)
+    print("--- gateway dispatcher ---")
+    run("gateway", "status", echo=True, check=False)
+
+
+def stop() -> None:
+    """Reclaim and archive unfinished cards without killing unrelated processes."""
+    print("== hermes-agent-swarm stop ==")
+    result = run("kanban", "list", "--json", check=False)
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        rows = []
+    if not isinstance(rows, list):
         rows = []
     for row in rows:
-        tid = row.get("id")
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        task_id = str(row["id"])
         if row.get("status") == "running":
-            run("kanban", "reclaim", tid, check=False)
-            print("  reclaimed", tid)
-    run("pkill", "-f", "work kanban task", check=False)
-    # archive root swarm cards (those with a root/swarm prefix) — archive all non-done
-    ls2 = run("kanban", "list", "--json", check=False)
-    try:
-        rows2 = json.loads(ls2.stdout)
-    except Exception:
-        rows2 = []
-    for row in rows2:
-        tid = row.get("id")
+            run("kanban", "reclaim", task_id, check=False)
         if row.get("status") != "done":
-            run("kanban", "archive", tid, check=False)
-            print("  archived", tid)
-    print("stand-down complete (board idle).")
+            run("kanban", "archive", task_id, check=False)
+            print(f"  archived {task_id}")
+    print("stand-down complete")
 
 
-def models():
-    print("SWARM_MODEL =", SWARM_MODEL, f"(provider: {PROVIDER})")
-    print("To change: edit SWARM_MODEL in", __file__, "then re-run `setup`.")
-    print("Or per-task override: hermes kanban set-model <task_id> <provider/model>")
+def show_models(model: str = DEFAULT_MODEL) -> None:
+    profiles = discover_profiles()
+    available = all(auth_status(profile) for profile in profiles)
+    print(f"provider={CHATGPT_PROVIDER}")
+    print(f"base_url={CHATGPT_BASE_URL}")
+    print(f"model={model}")
+    print(f"profiles={len(profiles)}")
+    print(f"oauth={'ready' if available else 'missing'}")
+    print("Override with --model MODEL or HERMES_SWARM_MODEL.")
+
+
+def show_profiles() -> None:
+    roster = build_roster(discover_profiles())
+    print(f"anchor={roster.anchor}")
+    for profile in roster.workers:
+        print(f"worker={profile}\t{task_title(profile)}")
+    print(f"verifier={roster.verifier}")
+    print(f"synthesizer={roster.synthesizer}")
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--model", default=DEFAULT_MODEL, help="ChatGPT Codex model slug")
+    sub = cli.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup")
+    for name in ("launch", "launch_persistent"):
+        launch_parser = sub.add_parser(name)
+        launch_parser.add_argument("goal")
+        launch_parser.add_argument("--workspace", help="Shared workspace path (persistent launch only)")
+    sub.add_parser("status")
+    sub.add_parser("stop")
+    sub.add_parser("models")
+    sub.add_parser("profiles")
+    return cli
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if args.command == "setup":
+        setup(args.model)
+    elif args.command == "launch":
+        launch(args.goal, model=args.model)
+    elif args.command == "launch_persistent":
+        launch(args.goal, persistent=True, workspace=args.workspace, model=args.model)
+    elif args.command == "status":
+        status()
+    elif args.command == "stop":
+        stop()
+    elif args.command == "models":
+        show_models(args.model)
+    elif args.command == "profiles":
+        show_profiles()
+    return 0
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if cmd == "setup":
-        setup()
-    elif cmd == "launch":
-        if len(sys.argv) < 3:
-            print("usage: swarm.py launch \"GOAL\""); sys.exit(1)
-        launch(sys.argv[2])
-    elif cmd == "launch_persistent":
-        if len(sys.argv) < 3:
-            print("usage: swarm.py launch_persistent \"GOAL\""); sys.exit(1)
-        launch_persistent(sys.argv[2])
-    elif cmd == "launch_vision":
-        if len(sys.argv) < 3:
-            print("usage: swarm.py launch_vision \"GOAL\""); sys.exit(1)
-        launch_vision(sys.argv[2])
-    elif cmd == "launch_persistent_vision":
-        if len(sys.argv) < 3:
-            print("usage: swarm.py launch_persistent_vision \"GOAL\""); sys.exit(1)
-        launch_persistent_vision(sys.argv[2])
-    elif cmd == "status":
-        status()
-    elif cmd == "stop":
-        stop()
-    elif cmd == "models":
-        models()
-    else:
-        print(__doc__); sys.exit(1)
+    raise SystemExit(main())
