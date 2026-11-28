@@ -1,8 +1,10 @@
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "swarm.py"
@@ -95,6 +97,18 @@ class ChatGPTModelTests(unittest.TestCase):
 
 
 class CoordinationIntegrationTests(unittest.TestCase):
+    def test_hermes_command_finds_user_local_binary_when_path_is_minimal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            binary = home / ".local" / "bin" / "hermes"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            binary.chmod(0o755)
+            with patch.object(swarm.Path, "home", return_value=home), patch.object(
+                swarm.shutil, "which", return_value=None
+            ), patch.dict(os.environ, {"HERMES_BIN": ""}, clear=False):
+                self.assertEqual(swarm.hermes_command(), str(binary))
+
     def test_todo_task_args_link_goal_to_kanban_root(self):
         args = swarm.todo_add_args("t_root123", "Ship the integration")
         self.assertEqual(args[:3], ["todo", "add", "Swarm - Ship the integration"])

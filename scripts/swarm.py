@@ -270,9 +270,13 @@ def hermes_command() -> str:
     found = shutil.which("hermes")
     if found:
         return found
-    legacy = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes"
-    if legacy.exists():
-        return str(legacy)
+    candidates = (
+        Path.home() / ".local" / "bin" / "hermes",
+        Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
     raise RuntimeError("Hermes CLI not found; set HERMES_BIN or add hermes to PATH")
 
 
