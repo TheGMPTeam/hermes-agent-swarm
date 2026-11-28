@@ -407,9 +407,14 @@ def kanban_create_args(
         "--workspace", workspace,
         "--priority", "10",
         "--created-by", anchor,
+        "--initial-status", "blocked",
         "--json",
         *model_override_args(model),
     ]
+
+
+def release_task_args(task_id: str) -> list[str]:
+    return ["kanban", "unblock", task_id]
 
 
 def _create_task(
@@ -545,6 +550,12 @@ def launch(
         anchor=roster.anchor,
     )
     run("kanban", "link", verifier_id, synthesizer_id)
+
+    # Release the complete graph atomically enough for a live dispatcher: every
+    # card was created blocked, so no worker can outrun dependency wiring.
+    task_ids = [planner_id, *worker_ids, verifier_id, synthesizer_id]
+    for task_id in filter(None, task_ids):
+        run(*release_task_args(str(task_id)))
 
     result: dict[str, object] = {
         "root_id": root_id,

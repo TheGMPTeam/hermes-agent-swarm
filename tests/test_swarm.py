@@ -149,6 +149,10 @@ class CoordinationIntegrationTests(unittest.TestCase):
         self.assertNotIn("--goal", args)
         self.assertIn("--model", args)
         self.assertIn("--provider", args)
+        self.assertEqual(args[args.index("--initial-status") + 1], "blocked")
+
+    def test_release_task_args_unblock_after_graph_is_linked(self):
+        self.assertEqual(swarm.release_task_args("t_worker"), ["kanban", "unblock", "t_worker"])
 
     def test_root_card_is_not_dispatched_as_a_goal_worker(self):
         args = swarm.root_create_args("Ship the integration", "default", "scratch")
